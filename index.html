@@ -1,0 +1,1161 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>نظام حضور الطلاب</title>
+    <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@300;400;500;600;700;800;900&family=Playfair+Display:wght@700;800&display=swap" rel="stylesheet">
+</head>
+<body>
+    <div id="root"></div>
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <!-- Firebase SDK v12 -->
+    <script src="https://www.gstatic.com/firebasejs/12.12.0/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/12.12.0/firebase-auth-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/12.12.0/firebase-database-compat.js"></script>
+    <script type="text/babel">
+        const { useState, useEffect, useRef, useCallback } = React;
+
+        // Firebase Configuration
+        const firebaseConfig = {
+          apiKey: "AIzaSyB3xhWRypnBWs38fV48rYzCoaPqlPRQ3WE",
+          authDomain: "ffff-76835.firebaseapp.com",
+          projectId: "ffff-76835",
+          storageBucket: "ffff-76835.firebasestorage.app",
+          messagingSenderId: "270623701895",
+          appId: "1:270623701895:web:7a0aab8954778ef2d5f122",
+          measurementId: "G-9DB39C1MWW",
+          databaseURL: "https://ffff-76835-default-rtdb.europe-west1.firebasedatabase.app"
+        };
+
+        // Initialize Firebase
+        if (!firebase.apps.length) {
+          firebase.initializeApp(firebaseConfig);
+        }
+        const db = firebase.database();
+        const auth = firebase.auth();
+
+/* ── Fonts ── */
+/* Already loaded via link tag above */
+
+/* ══════════════════════════════════════
+   HELPERS
+══════════════════════════════════════ */
+const pad = (n) => String(n).padStart(2, "0");
+const fmt = (d) => `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()}`;
+const fmtKey = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+
+// Week key = date of the Thursday of this Thu-Fri pair
+const getWeekKey = (d) => {
+  const dt = new Date(d);
+  dt.setHours(0, 0, 0, 0);
+  const day = dt.getDay(); // 4=Thu, 5=Fri
+  if (day === 4) return fmtKey(dt);
+  if (day === 5) { const thu = new Date(dt); thu.setDate(dt.getDate() - 1); return fmtKey(thu); }
+  // fallback for other days
+  const thu = new Date(dt);
+  const diff = (4 - day + 7) % 7;
+  thu.setDate(dt.getDate() + diff);
+  return fmtKey(thu);
+};
+
+const getDayType = (d) => {
+  const day = new Date(d).getDay();
+  if (day === 4) return "thursday";
+  if (day === 5) return "friday";
+  return null;
+};
+
+const PART_LABELS  = { tasbaha:"تسبحة", lecture1:"محاضرة 1", mass:"قداس", lecture2:"محاضرة 2", spiritual:"نوتة روحية" };
+const PART_ICONS   = { tasbaha:"🕊️", lecture1:"📖", mass:"✝️", lecture2:"📚", spiritual:"📝" };
+const PARTS_BY_DAY = { thursday:["tasbaha","lecture1"], friday:["mass","lecture2"] };
+const MONTH_AR     = ["يناير","فبراير","مارس","أبريل","مايو","يونيو","يوليو","أغسطس","سبتمبر","أكتوبر","نوفمبر","ديسمبر"];
+const DAY_AR       = { thursday:"الخميس", friday:"الجمعة" };
+
+/* Build weeks in a month: each week = {key, days[], hasThursday, hasFriday} */
+const getMonthWeeks = (year, month) => {
+  const map = {};
+  const d = new Date(year, month, 1);
+  while (d.getMonth() === month) {
+    const dt = getDayType(d);
+    if (dt) {
+      const wk = getWeekKey(d);
+      if (!map[wk]) map[wk] = { key:wk, days:[], hasThursday:false, hasFriday:false };
+      map[wk].days.push({ date:new Date(d), key:fmtKey(new Date(d)), dayType:dt });
+      if (dt==="thursday") map[wk].hasThursday = true;
+      if (dt==="friday")   map[wk].hasFriday   = true;
+    }
+    d.setDate(d.getDate() + 1);
+  }
+  return Object.values(map)
+    .sort((a,b) => a.key.localeCompare(b.key))
+    .map(wk => ({ ...wk, days: wk.days.sort((a,b)=>a.key.localeCompare(b.key)) }));
+};
+
+// Parts possible per week: 2 (Thu) + 2 (Fri) + 1 (spiritual) = 5 for complete week
+const weekPossible = (wk) => {
+  let total = 0;
+  if (wk.hasThursday) total += 2; // tasbaha + lecture1
+  if (wk.hasFriday) total += 2;   // mass + lecture2
+  if (wk.hasThursday || wk.hasFriday) total += 1; // spiritual (once per week)
+  return total;
+};
+
+/* ── Storage (Firebase + Local Cache) ── */
+const sGet = async (k) => { 
+  try { 
+    // First try localStorage cache immediately
+    const cached = localStorage.getItem(k);
+    if (cached) {
+      try {
+        const parsed = JSON.parse(cached);
+        return Array.isArray(parsed) ? parsed : [];
+      } catch (e) {
+        console.error('Parse error:', e);
+        return [];
+      }
+    }
+    
+    // If no cache, try Firebase in background (don't block UI)
+    if (db && db.ref) {
+      try {
+        const snapshot = await Promise.race([
+          db.ref(k).once('value'),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 2000))
+        ]);
+        if (snapshot.exists()) {
+          const data = snapshot.val();
+          const dataArray = Array.isArray(data) ? data : [];
+          localStorage.setItem(k, JSON.stringify(dataArray));
+          return dataArray;
+        }
+      } catch (err) {
+        console.log('Firebase read timeout/error, using cache:', err.message);
+      }
+    }
+    
+    return [];
+  } catch (err) { 
+    console.error('Storage read error:', err);
+    return []; 
+  } 
+};
+
+const sSet = async (k, v) => { 
+  try { 
+    // Always save to localStorage immediately
+    localStorage.setItem(k, JSON.stringify(v));
+    
+    // Then try to sync to Firebase in background (non-blocking)
+    if (db && db.ref) {
+      db.ref(k).set(v).catch(err => {
+        console.log('Firebase write timeout/error, saved locally:', err.message);
+      });
+    }
+  } catch (err) { 
+    console.error('Storage write error:', err);
+  } 
+};
+
+// Listen for real-time updates from Firebase
+function setupFirebaseSync(onStudentsUpdate, onRecordsUpdate, onConnectionChange) {
+  try {
+    if (!db || !db.ref) {
+      console.log('Firebase not ready');
+      return;
+    }
+
+    console.log('Setting up Firebase sync...');
+
+    // Listen to students changes
+    const studentsRef = db.ref('stu_v3');
+    studentsRef.on('value', snapshot => {
+      try {
+        if (snapshot.exists()) {
+          const students = snapshot.val();
+          const dataArray = Array.isArray(students) ? students : [];
+          console.log('Students updated from Firebase:', dataArray.length);
+          localStorage.setItem('stu_v3', JSON.stringify(dataArray));
+          if (onStudentsUpdate) onStudentsUpdate(dataArray);
+        }
+      } catch (err) {
+        console.error('Error processing students snapshot:', err);
+      }
+    }, err => {
+      console.error('Students listener error:', err.code, err.message);
+    });
+
+    // Listen to records changes
+    const recordsRef = db.ref('rec_v3');
+    recordsRef.on('value', snapshot => {
+      try {
+        if (snapshot.exists()) {
+          const records = snapshot.val();
+          const dataArray = Array.isArray(records) ? records : [];
+          console.log('Records updated from Firebase:', dataArray.length);
+          localStorage.setItem('rec_v3', JSON.stringify(dataArray));
+          if (onRecordsUpdate) onRecordsUpdate(dataArray);
+        }
+      } catch (err) {
+        console.error('Error processing records snapshot:', err);
+      }
+    }, err => {
+      console.error('Records listener error:', err.code, err.message);
+    });
+
+    // Check connection status
+    if (onConnectionChange) {
+      db.ref('.info/connected').on('value', snapshot => {
+        if (snapshot.val()) {
+          console.log('✅ Firebase connected');
+          if (onConnectionChange) onConnectionChange(true);
+        } else {
+          console.log('❌ Firebase disconnected');
+          if (onConnectionChange) onConnectionChange(false);
+        }
+      });
+    }
+
+  } catch (err) {
+    console.error('Firebase sync setup error:', err);
+  }
+}
+
+// Stop listening
+function stopFirebaseSync() {
+  try {
+    if (db && db.ref) {
+      db.ref('stu_v3').off();
+      db.ref('rec_v3').off();
+      db.ref('.info/connected').off();
+    }
+  } catch (err) {
+    console.error('Stop sync error:', err);
+  }
+}
+
+/* ══════════════════════════════════════
+   GLOBAL CSS
+══════════════════════════════════════ */
+const CSS = `
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --bg:#05070f;--bg1:#090d1a;--bg2:#0e1424;--bg3:#141c30;--bg4:#1c2840;--bg5:#243050;
+  --gold:#b8860b;--gold2:#d4a017;--gold3:#e8bc3a;--gold4:#f5d060;
+  --blue:#4a90d9;--green:#22c55e;--red:#ef4444;--amber:#f59e0b;
+  --text:#eef0f8;--text2:#9aa5b8;--text3:#5a6680;--text4:#3a4560;
+  --border:rgba(184,134,11,.15);--border2:rgba(255,255,255,.06);--border3:rgba(255,255,255,.03);
+  --shadow:0 8px 40px rgba(0,0,0,.6);--r:16px;--r2:12px;--r3:8px;
+}
+html{scroll-behavior:smooth}
+body{background:var(--bg);color:var(--text);font-family:'Cairo',sans-serif;direction:rtl;min-height:100vh}
+body::before{content:'';position:fixed;inset:0;z-index:0;pointer-events:none;
+  background:radial-gradient(ellipse 80% 50% at 20% -10%,rgba(184,134,11,.06) 0%,transparent 60%),
+             radial-gradient(ellipse 60% 40% at 80% 100%,rgba(74,144,217,.04) 0%,transparent 50%)}
+.app{min-height:100vh;display:flex;flex-direction:column;position:relative;z-index:1}
+.main{flex:1;padding:24px 20px 60px;max-width:1200px;margin:0 auto;width:100%}
+
+/* HEADER */
+.hdr{position:sticky;top:0;z-index:200;background:rgba(9,13,26,.98);backdrop-filter:blur(20px) saturate(1.5);border-bottom:2px solid var(--border);padding:0 24px;box-shadow:0 4px 16px rgba(0,0,0,.4)}
+.hdr-inner{display:flex;align-items:center;gap:0;max-width:1200px;margin:0 auto;justify-content:space-between}
+.logo-wrap{display:flex;align-items:center;gap:14px;padding:18px 0;flex:1}
+.logo-icon{width:48px;height:48px;border-radius:14px;flex-shrink:0;background:linear-gradient(135deg,var(--gold2),var(--gold4));display:flex;align-items:center;justify-content:center;font-size:24px;box-shadow:0 0 24px rgba(184,134,11,.35),inset 0 1px 0 rgba(255,255,255,.2);animation:pulse 3s ease-in-out infinite}
+@keyframes pulse{0%,100%{transform:scale(1);}50%{transform:scale(1.05);}}
+.logo-title{font-family:'Playfair Display',serif;font-size:18px;color:var(--gold3);letter-spacing:.5px;font-weight:900}
+.logo-sub{font-size:12px;color:var(--text2);margin-top:3px;font-weight:500}
+.nav{display:flex;gap:4px;margin-left:auto}
+.nb{padding:8px 18px;height:56px;border:none;background:transparent;color:var(--text3);font-family:'Cairo',sans-serif;font-size:14px;font-weight:700;cursor:pointer;transition:all .25s cubic-bezier(.4,0,.2,1);border-bottom:3px solid transparent;display:flex;align-items:center;gap:8px;position:relative}
+.nb:hover{color:var(--gold3);background:rgba(184,134,11,.06)}
+.nb.on{color:var(--gold3);border-bottom-color:var(--gold3);background:rgba(184,134,11,.1)}
+.ni{font-size:16px;display:flex;align-items:center;justify-content:center}
+
+/* CONNECTION STATUS */
+.conn-status{display:flex;align-items:center;gap:6px;padding:6px 14px;border-radius:20px;font-size:12px;font-weight:700;transition:all .3s}
+.conn-online{background:rgba(34,197,94,.15);color:var(--green);border:1px solid rgba(34,197,94,.3)}
+.conn-offline{background:rgba(239,68,68,.15);color:var(--red);border:1px solid rgba(239,68,68,.3)}
+.conn-dot{width:8px;height:8px;border-radius:50%;animation:blink 1s infinite}
+@keyframes blink{0%,100%{opacity:1}50%{opacity:.4}}
+
+/* DAY BANNER */
+.day-banner{border-radius:var(--r);margin-bottom:20px;padding:20px 24px;display:flex;align-items:center;justify-content:space-between;gap:16px;border:1px solid var(--border);background:linear-gradient(135deg,rgba(14,20,36,.9),rgba(28,40,64,.9));box-shadow:var(--shadow),inset 0 1px 0 rgba(255,255,255,.04);position:relative;overflow:hidden}
+.day-banner::before{content:'';position:absolute;top:-50%;left:-10%;width:220px;height:220px;background:radial-gradient(circle,rgba(184,134,11,.07) 0%,transparent 70%);pointer-events:none}
+.banner-day{font-size:22px;font-weight:900;color:var(--gold3)}
+.banner-date{font-size:13px;color:var(--text3);margin-top:5px;display:flex;align-items:center;gap:6px}
+.banner-badge{padding:8px 20px;border-radius:30px;font-size:13px;font-weight:700;white-space:nowrap}
+.badge-active{background:rgba(34,197,94,.1);color:var(--green);border:1px solid rgba(34,197,94,.2)}
+.badge-inactive{background:rgba(239,68,68,.1);color:var(--red);border:1px solid rgba(239,68,68,.2)}
+
+/* CARD */
+.card{background:linear-gradient(135deg,var(--bg2) 0%,rgba(14,20,36,.8) 100%);border:1.5px solid var(--border2);border-radius:var(--r);padding:28px;margin-bottom:20px;box-shadow:0 8px 32px rgba(0,0,0,.4);transition:all .25s;position:relative;overflow:hidden}
+.card::before{content:'';position:absolute;top:0;left:0;right:0;height:1px;background:linear-gradient(90deg,transparent,rgba(184,134,11,.3),transparent)}
+.card:hover{border-color:rgba(184,134,11,.25);box-shadow:0 12px 48px rgba(0,0,0,.5);transform:translateY(-2px)}
+.card-hd{display:flex;align-items:flex-start;gap:12px;margin-bottom:22px;position:relative;z-index:1}
+.card-hd-bar{width:4px;height:26px;border-radius:3px;background:linear-gradient(180deg,var(--gold2),var(--gold4));flex-shrink:0;box-shadow:0 0 12px rgba(184,134,11,.4)}
+.card-hd-title{font-size:17px;font-weight:900;color:var(--gold3);letter-spacing:.3px}
+.card-hd-sub{font-size:13px;color:var(--text2);margin-top:4px;font-weight:500}
+
+/* PARTS GRID */
+.parts-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:12px}
+.part-card{border-radius:var(--r2);border:2px solid var(--border2);background:linear-gradient(135deg,var(--bg3),rgba(20,28,48,.8));cursor:pointer;padding:20px 14px 16px;text-align:center;transition:all .25s cubic-bezier(.4,0,.2,1);user-select:none;position:relative;overflow:hidden}
+.part-card::after{content:'';position:absolute;inset:0;background:linear-gradient(135deg,rgba(184,134,11,.07),transparent);opacity:0;transition:opacity .25s}
+.part-card:hover{border-color:var(--gold2);transform:translateY(-4px);box-shadow:0 12px 28px rgba(0,0,0,.4)}
+.part-card.on{border-color:var(--gold3);background:linear-gradient(135deg,rgba(184,134,11,.15),rgba(184,134,11,.05));box-shadow:0 0 24px rgba(184,134,11,.2),0 6px 20px rgba(0,0,0,.3)}
+.pc-emoji{font-size:32px;display:block;margin-bottom:10px;animation:float 3s ease-in-out infinite}
+@keyframes float{0%,100%{transform:translateY(0)}50%{transform:translateY(-4px)}}
+.pc-name{font-size:15px;font-weight:800;color:var(--text);letter-spacing:.2px}
+.pc-hint{font-size:12px;color:var(--gold2);margin-top:6px;font-weight:600}
+.pc-check{position:absolute;top:10px;left:10px;width:24px;height:24px;border-radius:50%;background:var(--gold3);display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:900;color:#000;opacity:0;transform:scale(0);transition:all .3s cubic-bezier(.68,.55,.265,1.55);box-shadow:0 4px 12px rgba(184,134,11,.5)}
+.part-card.on .pc-check{opacity:1;transform:scale(1)}
+
+/* INPUT */
+.inp-wrap{position:relative}
+.inp{width:100%;padding:14px 18px;border-radius:var(--r2);border:2px solid var(--border2);background:var(--bg3);color:var(--text);font-family:'Cairo',sans-serif;font-size:15px;font-weight:600;outline:none;transition:all .25s}
+.inp::placeholder{color:var(--text4);font-weight:500}
+.inp:focus{border-color:var(--gold2);box-shadow:0 0 0 4px rgba(184,134,11,.12);background:linear-gradient(135deg,var(--bg4),var(--bg3))}
+.inp-hint{font-size:12px;color:var(--text2);margin-top:10px;display:flex;align-items:center;gap:8px;font-weight:500}
+
+/* AUTOCOMPLETE */
+.ac{position:absolute;top:calc(100% + 8px);right:0;left:0;z-index:300;background:var(--bg4);border:2px solid var(--border);border-radius:var(--r2);overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,.7);max-height:280px;overflow-y:auto;backdrop-filter:blur(10px)}
+.ac::-webkit-scrollbar{width:6px}.ac::-webkit-scrollbar-track{background:transparent}.ac::-webkit-scrollbar-thumb{background:var(--gold2);border-radius:3px;opacity:.5}
+.ac-row{padding:14px 18px;cursor:pointer;display:flex;align-items:center;gap:12px;transition:all .15s;border-bottom:1px solid var(--border3)}
+.ac-row:last-child{border-bottom:none}
+.ac-row:hover,.ac-row.on{background:rgba(184,134,11,.12);padding-left:24px}
+.ac-av{width:36px;height:36px;border-radius:50%;background:linear-gradient(135deg,var(--gold2),var(--gold4));display:flex;align-items:center;justify-content:center;font-size:14px;font-weight:900;color:#000;flex-shrink:0;box-shadow:0 2px 8px rgba(184,134,11,.3)}
+.ac-name{font-size:14px;font-weight:700;color:var(--text)}
+
+/* REG BUTTON */
+.reg-btn{width:100%;padding:16px;border-radius:var(--r2);border:none;cursor:pointer;font-family:'Cairo',sans-serif;font-size:16px;font-weight:900;background:linear-gradient(135deg,var(--gold),var(--gold3));color:#000;letter-spacing:.4px;box-shadow:0 6px 20px rgba(184,134,11,.4),inset 0 2px 0 rgba(255,255,255,.3);transition:all .25s cubic-bezier(.4,0,.2,1);margin-top:16px;position:relative;overflow:hidden;text-transform:uppercase;font-size:15px}
+.reg-btn:hover:not(:disabled){transform:translateY(-3px);box-shadow:0 8px 28px rgba(184,134,11,.5)}
+.reg-btn:active:not(:disabled){transform:translateY(-1px)}
+.reg-btn:disabled{opacity:.4;cursor:not-allowed;transform:none}
+
+/* FEED */
+.feed{display:flex;flex-direction:column;gap:10px}
+.feed-item{display:flex;align-items:center;gap:14px;padding:14px 18px;background:var(--bg3);border-radius:var(--r2);border:1px solid var(--border3);animation:slideIn .3s ease}
+@keyframes slideIn{from{opacity:0;transform:translateY(-8px)}to{opacity:1;transform:translateY(0)}}
+.fi-av{width:40px;height:40px;border-radius:50%;background:linear-gradient(135deg,var(--gold2),var(--gold4));display:flex;align-items:center;justify-content:center;font-size:15px;font-weight:900;color:#000;flex-shrink:0}
+.fi-name{font-size:15px;font-weight:800;color:var(--text)}
+.fi-tags{display:flex;flex-wrap:wrap;gap:5px;margin-top:5px}
+.fi-tag{font-size:11px;padding:2px 10px;border-radius:10px;background:rgba(184,134,11,.1);color:var(--gold3);border:1px solid rgba(184,134,11,.2);font-weight:700}
+.fi-time{margin-right:auto;font-size:12px;color:var(--text3);white-space:nowrap}
+
+/* REPORT TOP */
+.rep-top{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:20px}
+.mnav{display:flex;align-items:center;gap:10px}
+.mnav-btn{width:36px;height:36px;border-radius:var(--r3);border:1px solid var(--border2);background:var(--bg3);color:var(--text2);cursor:pointer;font-size:18px;display:flex;align-items:center;justify-content:center;transition:all .2s}
+.mnav-btn:hover{border-color:var(--gold2);color:var(--gold3);background:rgba(184,134,11,.08)}
+.mnav-label{font-size:17px;font-weight:900;color:var(--gold3);min-width:160px;text-align:center}
+
+/* STATS */
+.stats-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:14px;margin-bottom:24px}
+.stat-box{background:linear-gradient(135deg,var(--bg3),rgba(20,28,48,.8));border:2px solid var(--border2);border-radius:var(--r2);padding:20px 18px;text-align:center;position:relative;overflow:hidden;transition:all .25s}
+.stat-box::before{content:'';position:absolute;top:0;right:0;left:0;height:2px;background:linear-gradient(90deg,transparent,var(--gold2),transparent)}
+.stat-box:hover{border-color:rgba(184,134,11,.3);transform:translateY(-2px)}
+.stat-val{font-size:36px;font-weight:900;line-height:1;background:linear-gradient(135deg,var(--gold2),var(--gold4));-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text;margin:0}
+.stat-lbl{font-size:12px;color:var(--text2);margin-top:8px;font-weight:700;letter-spacing:.3px;text-transform:uppercase}
+.prog{height:8px;border-radius:4px;background:var(--bg4);margin-top:12px;overflow:hidden;border:1px solid var(--border3)}
+.prog-fill{height:100%;border-radius:3px;transition:width .8s cubic-bezier(.4,0,.2,1)}
+
+/* BUTTONS */
+.btn{padding:12px 22px;border-radius:var(--r2);border:none;cursor:pointer;font-family:'Cairo',sans-serif;font-size:15px;font-weight:800;transition:all .25s;text-transform:uppercase;letter-spacing:.2px}
+.btn-gold{background:linear-gradient(135deg,var(--gold),var(--gold3));color:#000;box-shadow:0 4px 16px rgba(184,134,11,.3);border:2px solid transparent}
+.btn-gold:hover{transform:translateY(-2px);box-shadow:0 6px 24px rgba(184,134,11,.4)}
+.btn-gold:disabled{opacity:.4;cursor:not-allowed;transform:none}
+.btn-sm{padding:10px 16px;font-size:13px}
+.btn-del{background:rgba(239,68,68,.12);color:#fb7185;border:2px solid rgba(239,68,68,.2);font-weight:700}
+.btn-del:hover{background:rgba(239,68,68,.2);border-color:rgba(239,68,68,.4)}
+
+/* TOAST */
+.toast-zone{position:fixed;bottom:32px;left:50%;transform:translateX(-50%);z-index:999;display:flex;flex-direction:column;gap:12px;align-items:center;pointer-events:none;max-width:90vw}
+.toast{padding:14px 24px;border-radius:12px;font-size:15px;font-weight:700;display:flex;align-items:center;gap:12px;white-space:nowrap;animation:tUp .3s cubic-bezier(.68,.55,.265,1.55);box-shadow:0 12px 40px rgba(0,0,0,.7);border:2px solid;backdrop-filter:blur(10px);pointer-events:auto}
+.t-ok{background:rgba(5,46,22,.95);border-color:#14532d;color:#4ade80}
+.t-err{background:rgba(45,10,10,.95);border-color:#7f1d1d;color:#fb7185}
+.t-wrn{background:rgba(45,26,0,.95);border-color:#78350f;color:#fbbf24}
+@keyframes tUp{from{opacity:0;transform:translateY(20px)}to{opacity:1;transform:translateY(0)}}
+
+/* LOGIN */
+.login-page{min-height:100vh;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,var(--bg) 0%,var(--bg2) 50%,var(--bg3) 100%);position:relative;overflow:hidden}
+.login-page::before{content:'';position:absolute;inset:0;background:radial-gradient(ellipse 80% 60% at 30% 20%,rgba(184,134,11,.1) 0%,transparent 60%),radial-gradient(ellipse 60% 50% at 70% 80%,rgba(74,144,217,.08) 0%,transparent 60%);pointer-events:none}
+.login-box{position:relative;z-index:10;background:linear-gradient(135deg,rgba(14,20,36,.95) 0%,rgba(20,28,48,.95) 100%);border:2px solid var(--border);border-radius:var(--r);padding:48px 40px;width:100%;max-width:380px;box-shadow:0 20px 60px rgba(0,0,0,.8),inset 0 1px 0 rgba(255,255,255,.06);backdrop-filter:blur(20px)}
+.login-head{text-align:center;margin-bottom:36px}
+.login-icon{font-size:56px;margin:0 auto 16px;display:block}
+.login-title{font-size:26px;font-weight:900;color:var(--gold3);letter-spacing:.5px;margin:0 0 8px}
+.login-sub{font-size:14px;color:var(--text2);font-weight:500}
+.login-form{display:flex;flex-direction:column;gap:16px}
+.login-inp{width:100%;padding:14px 18px;border-radius:var(--r2);border:2px solid var(--border2);background:var(--bg3);color:var(--text);font-family:'Cairo',sans-serif;font-size:15px;font-weight:600;outline:none;transition:all .25s}
+.login-inp::placeholder{color:var(--text4)}
+.login-inp:focus{border-color:var(--gold2);box-shadow:0 0 0 4px rgba(184,134,11,.12);background:linear-gradient(135deg,var(--bg4),var(--bg3))}
+.login-pwd{margin-bottom:4px}
+.login-show{position:absolute;right:16px;top:50%;transform:translateY(-50%);background:none;border:none;color:var(--text3);cursor:pointer;font-size:18px;transition:color .2s}
+.login-show:hover{color:var(--gold2)}
+.login-btn{width:100%;padding:14px;border-radius:var(--r2);border:none;background:linear-gradient(135deg,var(--gold),var(--gold3));color:#000;font-family:'Cairo',sans-serif;font-size:15px;font-weight:900;letter-spacing:.3px;cursor:pointer;transition:all .25s;text-transform:uppercase;box-shadow:0 6px 20px rgba(184,134,11,.4),inset 0 2px 0 rgba(255,255,255,.3);margin-top:8px}
+.login-btn:hover:not(:disabled){transform:translateY(-2px);box-shadow:0 8px 28px rgba(184,134,11,.5)}
+.login-btn:disabled{opacity:.4;cursor:not-allowed;transform:none}
+.login-err{background:rgba(239,68,68,.1);border:2px solid rgba(239,68,68,.2);color:#fb7185;padding:12px 16px;border-radius:var(--r3);font-size:14px;font-weight:700;display:none}
+.login-err.show{display:block;animation:slideIn .3s ease}
+.logout-btn{background:rgba(239,68,68,.12);color:#fb7185;border:2px solid rgba(239,68,68,.2);padding:8px 14px;border-radius:var(--r3);font-weight:700;cursor:pointer;font-size:13px;font-family:'Cairo',sans-serif;transition:all .2s;white-space:nowrap}
+.logout-btn:hover{background:rgba(239,68,68,.2);border-color:rgba(239,68,68,.4)}
+
+/* LOADING */
+.loading{min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;background:linear-gradient(135deg,var(--bg) 0%,var(--bg2) 100%)}
+.spin{width:48px;height:48px;border:4px solid var(--border2);border-top-color:var(--gold3);border-radius:50%;animation:spin 1s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+
+/* EMPTY */
+.empty{text-align:center;padding:48px 24px}
+.empty-ico{font-size:56px;margin-bottom:16px;display:block}
+.empty-txt{font-size:18px;font-weight:800;color:var(--gold3);margin-bottom:8px}
+.empty-hint{font-size:14px;color:var(--text2);line-height:1.6}
+
+/* FLEX */
+.flex{display:flex}
+.gap-3{gap:12px}
+
+/* DAY SELECTOR */
+.day-selector{display:flex;gap:8px;align-items:center;margin-bottom:20px;flex-wrap:wrap}
+.day-selector-label{font-size:14px;color:var(--text2);font-weight:700;white-space:nowrap;min-width:120px}
+.day-btn{padding:10px 16px;border-radius:var(--r2);border:2px solid var(--border2);background:var(--bg3);color:var(--text2);font-family:'Cairo',sans-serif;font-size:14px;font-weight:700;cursor:pointer;transition:all .25s;white-space:nowrap}
+.day-btn:hover{border-color:var(--gold2);color:var(--gold3);background:rgba(184,134,11,.08)}
+.day-btn.active{background:linear-gradient(135deg,var(--gold),var(--gold3));color:#000;border-color:var(--gold);box-shadow:0 4px 12px rgba(184,134,11,.3)}
+
+/* STUDENT PROFILE */
+.divider{height:1px;background:var(--border2);margin:20px 0}
+.stud-profile{display:flex;align-items:center;gap:16px;padding:16px 0}
+.sp-av{width:48px;height:48px;border-radius:50%;background:linear-gradient(135deg,var(--gold2),var(--gold4));display:flex;align-items:center;justify-content:center;font-size:18px;font-weight:900;color:#000;flex-shrink:0;box-shadow:0 2px 8px rgba(184,134,11,.3)}
+.sp-name{font-size:18px;font-weight:900;color:var(--text)}
+.sp-sub{font-size:13px;color:var(--text2);margin-top:4px;font-weight:500}
+
+/* TABLE */
+.tbl-outer{margin-top:20px;border-radius:var(--r);overflow:hidden;border:2px solid var(--border2)}
+.tbl-scroll{overflow-x:auto;max-height:600px;overflow-y:auto}
+.tbl-scroll::-webkit-scrollbar{height:8px;width:8px}
+.tbl-scroll::-webkit-scrollbar-track{background:transparent}
+.tbl-scroll::-webkit-scrollbar-thumb{background:var(--gold2);border-radius:4px;opacity:.5}
+table{width:100%;border-collapse:collapse;background:linear-gradient(135deg,var(--bg2),rgba(14,20,36,.8))}
+thead{background:linear-gradient(135deg,var(--bg3),rgba(20,28,48,.9));position:sticky;top:0;z-index:10}
+th{padding:14px 12px;text-align:right;font-weight:900;font-size:13px;color:var(--gold3);border-right:1px solid var(--border3);letter-spacing:.2px;white-space:nowrap}
+th:last-child{border-right:none}
+td{padding:12px;border-right:1px solid var(--border3);font-size:14px;color:var(--text2);border-bottom:1px solid var(--border3);white-space:nowrap}
+td:last-child{border-right:none}
+tr:last-child td{border-bottom:none}
+.date-cell{color:var(--gold2);font-weight:700;width:100px}
+.day-cell{font-weight:700;color:var(--text)}
+.day-thu{background:rgba(184,134,11,.1);color:var(--gold3);padding:4px 8px;border-radius:4px;font-weight:700}
+.day-fri{background:rgba(74,144,217,.1);color:var(--blue);padding:4px 8px;border-radius:4px;font-weight:700}
+.bp{display:inline-flex;align-items:center;justify-content:center;padding:4px 8px;border-radius:6px;font-weight:700;font-size:12px;white-space:nowrap}
+.bp-present{background:rgba(34,197,94,.15);color:var(--green);border:1px solid rgba(34,197,94,.3)}
+.bp-absent{background:rgba(239,68,68,.15);color:#fb7185;border:1px solid rgba(239,68,68,.3)}
+.bp-na{color:var(--text4);font-weight:700}
+.spi-badge{display:flex;flex-direction:column;gap:4px}
+.spi-day{font-size:11px;color:var(--gold2);font-weight:600}
+.spi-rowspan{color:var(--text4);font-size:12px}
+
+/* STUDENT LIST */
+.s-list{display:flex;flex-direction:column;gap:10px}
+.s-row{display:flex;align-items:center;gap:14px;padding:14px 16px;background:var(--bg3);border-radius:var(--r2);border:1px solid var(--border3);transition:all .2s}
+.s-row:hover{border-color:var(--gold2);transform:translateX(-4px)}
+.s-num{width:32px;height:32px;display:flex;align-items:center;justify-content:center;background:rgba(184,134,11,.1);border-radius:50%;font-weight:900;color:var(--gold3);font-size:14px;flex-shrink:0}
+.s-av{width:40px;height:40px;border-radius:50%;background:linear-gradient(135deg,var(--gold2),var(--gold4));display:flex;align-items:center;justify-content:center;font-size:14px;font-weight:900;color:#000;flex-shrink:0}
+.s-name{flex:1;font-size:15px;font-weight:800;color:var(--text)}
+`;
+
+
+const styleEl = document.createElement("style");
+styleEl.textContent = CSS;
+document.head.appendChild(styleEl);
+
+/* ── Toast hook ── */
+let tid = 0;
+function useToasts() {
+  const [toasts, setToasts] = useState([]);
+  const push = useCallback((msg, type="ok") => {
+    const id = ++tid;
+    setToasts(p => [...p, {id,msg,type}]);
+    setTimeout(() => setToasts(p => p.filter(t=>t.id!==id)), 3200);
+  }, []);
+  return [toasts, push];
+}
+
+/* ══════════════════════════════════════
+   LOGIN PAGE
+══════════════════════════════════════ */
+function LoginPage({ onLogin }) {
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [showPass, setShowPass] = useState(false);
+  const [error, setError] = useState("");
+
+  const handleLogin = () => {
+    setError("");
+    if (!username.trim()) { setError("الرجاء إدخال اسم المستخدم"); return; }
+    if (!password.trim()) { setError("الرجاء إدخال كلمة المرور"); return; }
+    
+    // Basic validation - in real app you'd verify against a server
+    if (username === "admin" && password === "1234") {
+      localStorage.setItem("_auth", JSON.stringify({ user: username, time: Date.now() }));
+      onLogin(username);
+    } else {
+      setError("اسم المستخدم أو كلمة المرور غير صحيحة");
+    }
+  };
+
+  const handleKeyPress = (e) => {
+    if (e.key === "Enter") handleLogin();
+  };
+
+  return (
+    <div className="login-page">
+      <div className="login-box">
+        <div className="login-head">
+          <span className="login-icon">⛪</span>
+          <h1 className="login-title">نظام الحضور</h1>
+          <p className="login-sub">تسجيل دخول الموقع</p>
+        </div>
+        
+        <form className="login-form" onSubmit={(e) => { e.preventDefault(); handleLogin(); }}>
+          <div>
+            <input className="login-inp" type="text" placeholder="اسم المستخدم"
+              value={username} onChange={(e) => setUsername(e.target.value)}
+              onKeyPress={handleKeyPress} autoFocus/>
+          </div>
+          
+          <div style={{ position: "relative" }}>
+            <input className="login-inp login-pwd" type={showPass ? "text" : "password"}
+              placeholder="كلمة المرور" value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              onKeyPress={handleKeyPress}/>
+            <button type="button" className="login-show" onClick={() => setShowPass(!showPass)}>
+              {showPass ? "🙈" : "👁️"}
+            </button>
+          </div>
+
+          {error && <div className={`login-err${error ? " show" : ""}`}>{error}</div>}
+
+          <button type="submit" className="login-btn" disabled={!username.trim() || !password.trim()}>
+            دخول
+          </button>
+        </form>
+
+        <div style={{ fontSize: "12px", color: "var(--text3)", textAlign: "center", marginTop: "20px" }}>
+          <p style={{ margin: "8px 0" }}>بيانات الدخول التجريبية:</p>
+          <p style={{ margin: "4px 0", color: "var(--text2)" }}>اسم المستخدم: <strong>admin</strong></p>
+          <p style={{ margin: "4px 0", color: "var(--text2)" }}>كلمة المرور: <strong>1234</strong></p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ══════════════════════════════════════
+   ROOT
+══════════════════════════════════════ */
+function App() {
+  const [tab, setTab]         = useState("attendance");
+  const [students, setStudents] = useState([]);
+  const [records,  setRecords]  = useState([]);
+  const [toasts,   addToast]    = useToasts();
+  const [user, setUser]         = useState(null);
+  const [loading, setLoading]   = useState(true);
+  const [connected, setConnected] = useState(false);
+
+  useEffect(() => {
+    // Clear old auth data to force fresh login
+    localStorage.removeItem("_auth");
+    
+    let isActive = true;
+    
+    // Load data immediately from localStorage
+    (async () => {
+      try {
+        const s = await sGet("stu_v3");
+        const r = await sGet("rec_v3");
+        if (isActive) {
+          setStudents(Array.isArray(s) ? s : []);
+          setRecords(Array.isArray(r) ? r : []);
+          setLoading(false);
+        }
+      } catch (err) {
+        console.error('Load error:', err);
+        if (isActive) {
+          setStudents([]);
+          setRecords([]);
+          setLoading(false);
+        }
+      }
+    })();
+
+    // Setup Firebase real-time sync in background
+    const syncTimer = setTimeout(() => {
+      if (isActive) {
+        setupFirebaseSync(setStudents, setRecords, setConnected);
+      }
+    }, 500);
+
+    // Cleanup on unmount
+    return () => {
+      isActive = false;
+      clearTimeout(syncTimer);
+      stopFirebaseSync();
+    };
+  }, []);
+
+  const handleLogout = () => {
+    localStorage.removeItem("_auth");
+    setUser(null);
+    stopFirebaseSync();
+  };
+
+  // Show login page if not authenticated
+  if (!user) {
+    return <LoginPage onLogin={setUser}/>;
+  }
+
+  // Show loading screen only for first 3 seconds
+  if (loading) return (
+    <div className="loading">
+      <div className="spin"/>
+      <div style={{color:"var(--text3)",fontFamily:"Cairo,sans-serif"}}>جاري التحميل…</div>
+    </div>
+  );
+
+  const saveStudents = async (arr) => { setStudents(arr); await sSet("stu_v3", arr); };
+  const saveRecords  = async (arr) => { setRecords(arr);  await sSet("rec_v3", arr); };
+
+  const TABS = [
+    { id:"attendance", label:"تسجيل الحضور", icon:"📋" },
+    { id:"reports",    label:"التقارير",      icon:"📊" },
+    { id:"manage",     label:"إدارة الطلاب",  icon:"👥" },
+  ];
+
+  return (
+    <div className="app">
+      <header className="hdr">
+        <div className="hdr-inner">
+          <div className="logo-wrap">
+            <div className="logo-icon">⛪</div>
+            <div>
+              <div className="logo-title">نظام حضور الطلاب</div>
+              <div className="logo-sub">الاجتماعات الأسبوعية · الخميس والجمعة</div>
+            </div>
+          </div>
+          <nav className="nav">
+            {TABS.map(t => (
+              <button key={t.id} className={`nb${tab===t.id?" on":""}`} onClick={()=>setTab(t.id)}>
+                <span className="ni">{t.icon}</span>{t.label}
+              </button>
+            ))}
+            <div style={{display:"flex",alignItems:"center",gap:"12px",marginRight:"12px",paddingLeft:"12px",borderLeft:"2px solid var(--border)"}}>
+              <div className={`conn-status${connected?" conn-online":" conn-offline"}`}>
+                <span className="conn-dot" style={{backgroundColor:connected?"#22c55e":"#ef4444"}}/>
+                {connected?"مزامن":"بدون كنكشن"}
+              </div>
+              <span style={{fontSize:"13px",color:"var(--gold3)",fontWeight:"700"}}>👤 {user}</span>
+              <button className="logout-btn" onClick={handleLogout}>تسجيل خروج</button>
+            </div>
+          </nav>
+        </div>
+      </header>
+
+      <main className="main">
+        {tab==="attendance" && <AttendancePage students={students} records={records} saveRecords={saveRecords} toast={addToast}/>}
+        {tab==="reports"    && <ReportsPage    students={students} records={records}/>}
+        {tab==="manage"     && <ManagePage     students={students} saveStudents={saveStudents} toast={addToast}/>}
+      </main>
+
+      <div className="toast-zone">
+        {toasts.map(t => (
+          <div key={t.id} className={`toast t-${t.type}`}>
+            {t.type==="ok"?"✅":t.type==="err"?"❌":"⚠️"} {t.msg}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/* ══════════════════════════════════════
+   ATTENDANCE PAGE
+══════════════════════════════════════ */
+function AttendancePage({ students, records, saveRecords, toast }) {
+  const today    = new Date();
+  const [selectedDayType, setSelectedDayType] = useState("thursday");
+  
+  // Calculate the date for the selected day in the current week
+  // If selected day has already passed this week, use next week
+  const getSelectedDayDate = () => {
+    const dt = new Date(today);
+    dt.setHours(0, 0, 0, 0);
+    const currentDay = dt.getDay(); // 0=Sun, 4=Thu, 5=Fri
+    const targetDay = selectedDayType === "thursday" ? 4 : 5;
+    
+    let daysToAdd = targetDay - currentDay;
+    if (daysToAdd < 0) daysToAdd += 7; // Next week if passed
+    if (daysToAdd === 0) daysToAdd = 0; // Today if it's the selected day
+    
+    const result = new Date(dt);
+    result.setDate(dt.getDate() + daysToAdd);
+    return result;
+  };
+
+  const selectedDate = getSelectedDayDate();
+  const selectedDateKey = fmtKey(selectedDate);
+  const selectedWeekKey = getWeekKey(selectedDate);
+
+  const [parts,  setParts]  = useState([]);
+  const [query,  setQuery]  = useState("");
+  const [suggs,  setSuggs]  = useState([]);
+  const [acIdx,  setAcIdx]  = useState(-1);
+  const [recent, setRecent] = useState([]);
+  const inputRef = useRef();
+
+  const availParts = [...(PARTS_BY_DAY[selectedDayType]||[]), "spiritual"];
+
+  const togglePart = (p) => setParts(prev => prev.includes(p) ? prev.filter(x=>x!==p) : [...prev,p]);
+
+  const handleQuery = (v) => {
+    setQuery(v); setAcIdx(-1);
+    setSuggs(v.trim() ? students.filter(s=>s.name.includes(v.trim())).slice(0,8) : []);
+  };
+
+  const register = (studentName) => {
+    const student = students.find(s=>s.name===studentName);
+    if (!student) { toast("الطالب غير موجود في القائمة","err"); return; }
+    if (!parts.length) { toast("اختر جزءاً واحداً على الأقل","wrn"); return; }
+
+    const newRecs = [...records];
+    const added = [], skipped = [];
+
+    for (const part of parts) {
+      if (part==="spiritual") {
+        // once per week
+        if (newRecs.find(r=>r.sid===student.id && r.part==="spiritual" && r.wk===selectedWeekKey)) {
+          skipped.push(PART_LABELS.spiritual); continue;
+        }
+      } else {
+        // once per day per part
+        if (newRecs.find(r=>r.sid===student.id && r.part===part && r.dk===selectedDateKey)) {
+          skipped.push(PART_LABELS[part]); continue;
+        }
+      }
+      newRecs.push({
+        id:   `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        sid:  student.id,
+        name: student.name,
+        date: selectedDate.toISOString(),
+        dk:   selectedDateKey,
+        dt:   selectedDayType,
+        part,
+        wk:   selectedWeekKey,
+      });
+      added.push(PART_LABELS[part]);
+    }
+
+    if (added.length) {
+      saveRecords(newRecs);
+      setRecent(p => [{
+        name: student.name, parts: added,
+        time: new Date().toLocaleTimeString("ar-EG",{hour:"2-digit",minute:"2-digit"})
+      }, ...p.slice(0,9)]);
+      toast(`تم تسجيل ${student.name}`, "ok");
+    }
+    if (skipped.length) toast(`مسجّل مسبقاً: ${skipped.join("، ")}`, "wrn");
+
+    setQuery(""); setSuggs([]); inputRef.current?.focus();
+  };
+
+  const handleKey = (e) => {
+    if (e.key==="ArrowDown") { e.preventDefault(); setAcIdx(i=>Math.min(i+1,suggs.length-1)); }
+    else if (e.key==="ArrowUp") { e.preventDefault(); setAcIdx(i=>Math.max(i-1,0)); }
+    else if (e.key==="Enter") {
+      e.preventDefault();
+      const n = acIdx>=0 ? suggs[acIdx]?.name : query.trim();
+      if (n) register(n);
+      setSuggs([]);
+    }
+    else if (e.key==="Escape") setSuggs([]);
+  };
+
+  const dayArabic = `يوم ${DAY_AR[selectedDayType]}`;
+  const displayDate = selectedDate.toLocaleDateString("ar-EG",{day:"numeric",month:"long",year:"numeric"});
+
+  return (
+    <>
+      <div className="day-banner">
+        <div>
+          <div className="banner-day">{dayArabic}</div>
+          <div className="banner-date">
+            <span>📅</span>
+            <span>{displayDate}</span>
+          </div>
+        </div>
+        <div className="banner-badge badge-active">
+          ✅ اختر اليوم المطلوب
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="card-hd">
+          <div className="card-hd-bar"/>
+          <div>
+            <div className="card-hd-title">اختر يوم التسجيل</div>
+            <div className="card-hd-sub">اختر الخميس أو الجمعة للتسجيل</div>
+          </div>
+        </div>
+        <div className="day-selector">
+          <span className="day-selector-label">اليوم المطلوب:</span>
+          <button className={`day-btn${selectedDayType==="thursday"?" active":""}`} 
+            onClick={()=>setSelectedDayType("thursday")}>
+            🕌 الخميس
+          </button>
+          <button className={`day-btn${selectedDayType==="friday"?" active":""}`} 
+            onClick={()=>setSelectedDayType("friday")}>
+            ✝️ الجمعة
+          </button>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="card-hd">
+          <div className="card-hd-bar"/>
+          <div>
+            <div className="card-hd-title">اختر الأجزاء</div>
+            <div className="card-hd-sub">يمكن اختيار أكثر من جزء في نفس الوقت</div>
+          </div>
+        </div>
+        <div className="parts-grid">
+          {availParts.map(p => (
+            <div key={p} className={`part-card${parts.includes(p)?" on":""}`} onClick={()=>togglePart(p)}>
+              <div className="pc-check">✓</div>
+              <span className="pc-emoji">{PART_ICONS[p]}</span>
+              <div className="pc-name">{PART_LABELS[p]}</div>
+              {p==="spiritual" && <div className="pc-hint">مرة واحدة / أسبوع</div>}
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="card-hd">
+          <div className="card-hd-bar"/>
+          <div>
+            <div className="card-hd-title">تسجيل باسم الطالب</div>
+            <div className="card-hd-sub">اكتب الاسم واضغط Enter للتسجيل الفوري</div>
+          </div>
+        </div>
+        <div className="inp-wrap">
+          <input ref={inputRef} className="inp"
+            placeholder="ابدأ بكتابة اسم الطالب…"
+            value={query} onChange={e=>handleQuery(e.target.value)}
+            onKeyDown={handleKey} autoComplete="off"/>
+          {suggs.length>0 && (
+            <div className="ac">
+              {suggs.map((s,i)=>(
+                <div key={s.id} className={`ac-row${i===acIdx?" on":""}`}
+                  onMouseDown={()=>{register(s.name);setSuggs([]);}}>
+                  <div className="ac-av">{s.name[0]}</div>
+                  <div className="ac-name">{s.name}</div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+        <div className="inp-hint"><span>⌨️</span><span>↑↓ للتنقل · Enter للتسجيل · Esc للإغلاق</span></div>
+        <button className="reg-btn"
+          disabled={!query.trim()||!parts.length}
+          onClick={()=>{register(query.trim());setSuggs([]);}}>
+          تسجيل الحضور
+        </button>
+      </div>
+
+      {recent.length>0 && (
+        <div className="card">
+          <div className="card-hd">
+            <div className="card-hd-bar"/>
+            <div className="card-hd-title">آخر التسجيلات</div>
+          </div>
+          <div className="feed">
+            {recent.map((r,i)=>(
+              <div key={i} className="feed-item">
+                <div className="fi-av">{r.name[0]}</div>
+                <div>
+                  <div className="fi-name">{r.name}</div>
+                  <div className="fi-tags">{r.parts.map(p=><span key={p} className="fi-tag">{p}</span>)}</div>
+                </div>
+                <div className="fi-time">{r.time}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+/* ══════════════════════════════════════
+   REPORTS PAGE
+══════════════════════════════════════ */
+function ReportsPage({ students, records }) {
+  const now = new Date();
+  const [year,  setYear]  = useState(now.getFullYear());
+  const [month, setMonth] = useState(now.getMonth());
+  const [query, setQuery] = useState("");
+  const [suggs, setSuggs] = useState([]);
+  const [sel,   setSel]   = useState(null);
+
+  const weeks = getMonthWeeks(year, month);
+
+  const prevMonth = () => month===0 ? (setMonth(11), setYear(y=>y-1)) : setMonth(m=>m-1);
+  const nextMonth = () => month===11? (setMonth(0),  setYear(y=>y+1)) : setMonth(m=>m+1);
+
+  const handleQuery = (v) => {
+    setQuery(v);
+    setSuggs(v.trim() ? students.filter(s=>s.name.includes(v.trim())).slice(0,8) : []);
+  };
+  const pickStudent = (s) => { setSel(s); setQuery(s.name); setSuggs([]); };
+
+  // Records for this student in this month
+  const monthRecs = sel
+    ? records.filter(r => r.sid===sel.id && r.dk?.startsWith(`${year}-${pad(month+1)}`))
+    : [];
+
+  const attended      = (dk, part) => monthRecs.some(r=>r.dk===dk && r.part===part);
+  const spiritualDone = (wk)       => monthRecs.some(r=>r.part==="spiritual" && r.wk===wk);
+  const spirDay       = (wk)       => { const r=monthRecs.find(r=>r.part==="spiritual"&&r.wk===wk); return r?(r.dt==="thursday"?"الخميس":"الجمعة"):null; };
+
+  // TOTAL POSSIBLE = Σ weekPossible(wk) over all weeks in month
+  // Complete week = 5 parts, so 4 weeks = 20 ✓
+  const totalPossible = weeks.reduce((s,wk)=>s+weekPossible(wk), 0);
+
+  const totalAttended = sel ? (() => {
+    let n = 0;
+    weeks.forEach(wk => {
+      wk.days.forEach(d => {
+        (PARTS_BY_DAY[d.dayType]||[]).forEach(p=>{ if(attended(d.key,p)) n++; });
+      });
+      if (spiritualDone(wk.key)) n++;
+    });
+    return n;
+  })() : 0;
+
+  const pct       = totalPossible>0 ? Math.round(totalAttended/totalPossible*100) : 0;
+  const pctColor  = pct>=75 ? "var(--green)" : pct>=50 ? "var(--gold3)" : "var(--red)";
+  const progColor = pct>=75 ? "linear-gradient(90deg,#16a34a,#22c55e)" : pct>=50 ? "linear-gradient(90deg,var(--gold),var(--gold3))" : "linear-gradient(90deg,#b91c1c,#ef4444)";
+
+  return (
+    <>
+      <div className="card">
+        <div className="rep-top">
+          <div className="mnav">
+            <button className="mnav-btn" onClick={nextMonth}>›</button>
+            <div className="mnav-label">{MONTH_AR[month]} {year}</div>
+            <button className="mnav-btn" onClick={prevMonth}>‹</button>
+          </div>
+          <div className="inp-wrap" style={{flex:1,maxWidth:320}}>
+            <input className="inp" placeholder="ابحث عن طالب…"
+              value={query} onChange={e=>handleQuery(e.target.value)} autoComplete="off"/>
+            {suggs.length>0 && (
+              <div className="ac">
+                {suggs.map(s=>(
+                  <div key={s.id} className="ac-row" onMouseDown={()=>pickStudent(s)}>
+                    <div className="ac-av">{s.name[0]}</div>
+                    <div className="ac-name">{s.name}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {sel && (
+          <>
+            <div className="divider"/>
+            <div className="stud-profile">
+              <div className="sp-av">{sel.name[0]}</div>
+              <div>
+                <div className="sp-name">{sel.name}</div>
+                <div className="sp-sub">
+                  تقرير {MONTH_AR[month]} {year} · {weeks.length} أسابيع × 5 أجزاء = {totalPossible} جزء إجمالي
+                </div>
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+
+      {sel ? (
+        <>
+          <div className="stats-row">
+            <div className="stat-box">
+              <div className="stat-val" style={{color:"var(--green)"}}>{totalAttended}</div>
+              <div className="stat-lbl">أجزاء الحضور</div>
+            </div>
+            <div className="stat-box">
+              <div className="stat-val" style={{color:"var(--red)"}}>{totalPossible-totalAttended}</div>
+              <div className="stat-lbl">أجزاء الغياب</div>
+            </div>
+            <div className="stat-box">
+              <div className="stat-val" style={{color:"var(--text2)"}}>{totalPossible}</div>
+              <div className="stat-lbl">الإجمالي</div>
+            </div>
+            <div className="stat-box">
+              <div className="stat-val" style={{color:pctColor}}>{pct}%</div>
+              <div className="stat-lbl">نسبة الحضور</div>
+              <div className="prog"><div className="prog-fill" style={{width:`${pct}%`,background:progColor}}/></div>
+            </div>
+          </div>
+
+          <div className="tbl-outer">
+            <div className="tbl-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th className="gold">التاريخ</th>
+                    <th className="gold">اليوم</th>
+                    <th className="gold">🕊️ تسبحة</th>
+                    <th className="gold">📖 محاضرة 1</th>
+                    <th className="blue">✝️ قداس</th>
+                    <th className="blue">📚 محاضرة 2</th>
+                    <th className="spi">📝 نوتة روحية</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {weeks.map((wk) => {
+                    const spirOk  = spiritualDone(wk.key);
+                    const spirDy  = spirDay(wk.key);
+                    return wk.days.map((d, di) => {
+                      const isThu    = d.dayType==="thursday";
+                      const isFri    = d.dayType==="friday";
+                      const showSpir = di===0; // show spiritual once per week on first row
+
+                      return (
+                        <tr key={d.key}>
+                          <td className="date-cell">{fmt(d.date)}</td>
+                          <td className="day-cell">
+                            {isThu ? <span className="day-thu">الخميس</span> : <span className="day-fri">الجمعة</span>}
+                          </td>
+                          <td>
+                            {isThu
+                              ? <span className={`bp ${attended(d.key,"tasbaha")?"bp-present":"bp-absent"}`}>{attended(d.key,"tasbaha")?"✓ حاضر":"✗ غايب"}</span>
+                              : <span className="bp-na">—</span>}
+                          </td>
+                          <td>
+                            {isThu
+                              ? <span className={`bp ${attended(d.key,"lecture1")?"bp-present":"bp-absent"}`}>{attended(d.key,"lecture1")?"✓ حاضر":"✗ غايب"}</span>
+                              : <span className="bp-na">—</span>}
+                          </td>
+                          <td>
+                            {isFri
+                              ? <span className={`bp ${attended(d.key,"mass")?"bp-present":"bp-absent"}`}>{attended(d.key,"mass")?"✓ حاضر":"✗ غايب"}</span>
+                              : <span className="bp-na">—</span>}
+                          </td>
+                          <td>
+                            {isFri
+                              ? <span className={`bp ${attended(d.key,"lecture2")?"bp-present":"bp-absent"}`}>{attended(d.key,"lecture2")?"✓ حاضر":"✗ غايب"}</span>
+                              : <span className="bp-na">—</span>}
+                          </td>
+                          <td>
+                            {showSpir ? (
+                              <div className="spi-badge">
+                                <span className={`bp ${spirOk?"bp-present":"bp-absent"}`}>{spirOk?"✓ حاضر":"✗ غايب"}</span>
+                                {spirOk && <div className="spi-day">سُجّلت يوم {spirDy}</div>}
+                              </div>
+                            ) : (
+                              <span className="spi-rowspan">↑ للأسبوع</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    });
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </>
+      ) : (
+        <div className="empty">
+          <div className="empty-ico">🔍</div>
+          <div className="empty-txt">ابحث عن طالب لعرض تقريره</div>
+          <div className="empty-hint">
+            شهر {MONTH_AR[month]}: {weeks.length} أسابيع × 5 أجزاء = {totalPossible} جزء
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+/* ══════════════════════════════════════
+   MANAGE PAGE
+══════════════════════════════════════ */
+function ManagePage({ students, saveStudents, toast }) {
+  const [name, setName] = useState("");
+
+  const add = () => {
+    const t = name.trim();
+    if (!t) return;
+    if (students.find(s=>s.name===t)) { toast("الطالب موجود بالفعل","err"); return; }
+    saveStudents([...students, { id:`s-${Date.now()}-${Math.random().toString(36).slice(2)}`, name:t }]);
+    toast(`تم إضافة ${t}`, "ok");
+    setName("");
+  };
+
+  const del = (id, nm) => {
+    if (!confirm(`هل تريد حذف "${nm}"؟`)) return;
+    saveStudents(students.filter(s=>s.id!==id));
+    toast(`تم حذف ${nm}`, "wrn");
+  };
+
+  return (
+    <>
+      <div className="card">
+        <div className="card-hd">
+          <div className="card-hd-bar"/>
+          <div>
+            <div className="card-hd-title">إضافة طالب جديد</div>
+            <div className="card-hd-sub">الطلاب المضافون يظهرون في التسجيل والتقارير</div>
+          </div>
+        </div>
+        <div className="flex gap-3">
+          <input className="inp" style={{flex:1}} placeholder="اسم الطالب…"
+            value={name} onChange={e=>setName(e.target.value)} onKeyDown={e=>e.key==="Enter"&&add()}/>
+          <button className="btn btn-gold" onClick={add} disabled={!name.trim()}>إضافة</button>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="card-hd">
+          <div className="card-hd-bar"/>
+          <div className="card-hd-title">قائمة الطلاب ({students.length})</div>
+        </div>
+        {students.length===0 ? (
+          <div className="empty">
+            <div className="empty-ico">👥</div>
+            <div className="empty-txt">لا يوجد طلاب بعد</div>
+            <div className="empty-hint">أضف طلابك من الحقل بالأعلى</div>
+          </div>
+        ) : (
+          <div className="s-list">
+            {students.map((s,i)=>(
+              <div key={s.id} className="s-row">
+                <span className="s-num">{i+1}</span>
+                <div className="s-av">{s.name[0]}</div>
+                <span className="s-name">{s.name}</span>
+                <button className="btn btn-sm btn-del" onClick={()=>del(s.id,s.name)}>حذف</button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </>
+  );
+}
+
+// Render the app
+const root = ReactDOM.createRoot(document.getElementById('root'));
+root.render(React.createElement(App));
+    </script>
+</body>
+</html>
